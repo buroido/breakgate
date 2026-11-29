@@ -84,7 +84,9 @@
 
 ### 実行ファイル版（Windows・Python不要）
 
-[`bin/PomodoroApp.exe`](bin/PomodoroApp.exe) をダウンロードして実行します。
+**[⬇ PomodoroApp.exe をダウンロード（最新版）](https://github.com/buroido/breakgate/releases/latest/download/PomodoroApp.exe)** して実行します。
+
+過去のバージョンと更新内容は [Releases](https://github.com/buroido/breakgate/releases) にあります。
 
 > ⚠️ **楽曲（`.mid`）はリポジトリに含まれていません**（権利の都合による）。
 > exe と同じ階層に `music/` フォルダを作り、お手持ちの MIDI ファイルを入れてください。
@@ -134,8 +136,6 @@ pyinstaller PomodoroApp.spec
 
 ```
 breakgate/
-├── bin/
-│   └── PomodoroApp.exe      ビルド済み実行ファイル（Windows）
 └── source/
     ├── main.py              ポモドーロ本体・UI・各モード起動・画面制御
     ├── qt_midi_game.py      MIDIリズムゲーム（譜面生成・再生・判定・描画）
@@ -147,6 +147,8 @@ breakgate/
     ├── music/               楽曲(.mid)の置き場所（中身は各自用意）
     └── README.md            ⭐ 詳細な使い方・仕様はこちら
 ```
+
+実行ファイル（exe）はリポジトリに含めず、[Releases](https://github.com/buroido/breakgate/releases) で配布しています。
 
 **➡️ セットアップ・全モードの詳細・トラブルシューティングは [`source/README.md`](source/README.md) を参照してください。**
 

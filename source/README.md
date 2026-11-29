@@ -38,6 +38,9 @@ python main.py
 
 ## 実行ファイル（exe）のビルド
 
+ビルド済みの exe は [Releases](https://github.com/buroido/breakgate/releases/latest) からダウンロードできます。
+自分でビルドする場合は、次の手順で作成します。
+
 PyInstaller の設定ファイル `PomodoroApp.spec` を同梱しています。
 
 ```bash

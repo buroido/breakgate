@@ -11,9 +11,8 @@ venv/
 /summary.pdf
 /summary.docx
 
-# bin は exe のみ追跡
-/bin/*
-!/bin/PomodoroApp.exe
+# exe は GitHub Releases で配布する（bin は手元用）
+/bin/
 
 # 更新用スクリプト（手元用・リポジトリには含めない）
 *.bat
