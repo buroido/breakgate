@@ -1,32 +1,29 @@
 import sys
 import time
-import threading
 import os
-import random
-import subprocess
-from PyQt5.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QInputDialog, QFileDialog
-from PyQt5.QtCore import Qt, QTimer,QObject,QEventLoop
-from qt_midi_game import MidiGame
-from midi_utils import list_midi_output_devices, pick_default_midi_out_id, open_output_or_none
+from PyQt5.QtWidgets import (
+    QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
+    QInputDialog, QFileDialog, QDialog, QListWidget, QComboBox, QMessageBox,
+)
+from PyQt5.QtCore import Qt, QTimer, QObject
+from PyQt5.QtGui import QGuiApplication, QCursor
+import pygame.midi
 
-# 追加：クロスプラットフォームWindowユーティリティ
+from qt_midi_game import MidiGame
+from qt_tetris_game import TetrisGame
+from midi_utils import list_midi_output_devices, pick_default_midi_out_id
+from external_process import (
+    STOPPED, ALREADY_EXITED,
+    find_python_command, launch_script, launch_app, stop_external,
+)
 from xplatform_window import (
     make_click_through,
     raise_topmost_noactivate,
     activate_for_input,
     show_fullscreen_borderless,
 )
-from PyQt5.QtCore import Qt
-from qt_tetris_game import TetrisGame
-from PyQt5.QtGui import QGuiApplication, QCursor
-from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel, QFileDialog, QComboBox
-)
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
-# ===== MIDI 出力ユーティリティ =====
-import pygame.midi
-import platform
-import shutil
+
+
 # --- mac の .app を正規化するヘルパー ---
 def normalize_to_app_bundle(path: str) -> str:
     p = path
@@ -36,91 +33,6 @@ def normalize_to_app_bundle(path: str) -> str:
             break
         p = parent
     return p if p and p.lower().endswith(".app") else path
-
-def is_macos():
-    return sys.platform == "darwin"
-
-def is_windows():
-    return sys.platform.startswith("win")
-
-def app_display_name_from_app_path(app_path: str) -> str:
-    # /Applications/Foo Bar.app → Foo Bar
-    base = os.path.basename(app_path)
-    if base.lower().endswith(".app"):
-        return base[:-4]
-    return base
-
-def launch_external(path: str):
-    """
-    Windows: .exe を Popen で起動（proc を返す）
-    macOS : .app を 'open' で起動（proc は 'open' のもの。アプリ名を返して終了時に使う）
-    戻り値: dict(method, proc, app_name)
-    """
-    if is_windows():
-        proc = subprocess.Popen([path])
-        return {"method": "win_exe", "proc": proc, "app_name": None}
-    elif is_macos():
-        # open コマンドで起動（-a は .app パスじゃなくバンドル名で起動する時に使うが、ここはパス指定）
-        proc = subprocess.Popen(["open", path])
-        app_name = app_display_name_from_app_path(path)
-        return {"method": "mac_app", "proc": proc, "app_name": app_name}
-    else:
-        # 他OSは一旦直接起動にトライ（任意）
-        proc = subprocess.Popen([path])
-        return {"method": "generic", "proc": proc, "app_name": None}
-
-def quit_external(runinfo: dict):
-    """
-    launch_external の戻りを受けて終了処理。
-    """
-    method = runinfo.get("method")
-    proc   = runinfo.get("proc")
-    app    = runinfo.get("app_name")
-
-    if method == "win_exe":
-        if proc:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        return True
-
-    if method == "mac_app":
-        # AppleScript で優雅に終了
-        if app:
-            try:
-                subprocess.run(
-                    ["osascript", "-e", f'tell application "{app}" to quit'],
-                    check=False
-                )
-                # 念のため少し待つ
-                time.sleep(1.0)
-            except Exception:
-                pass
-            # まだ生きていそうならフォールバック（pkill）
-            try:
-                # pkill が無い可能性は低いが一応 guard
-                if shutil.which("pkill"):
-                    subprocess.run(["pkill", "-x", app], check=False)
-            except Exception:
-                pass
-        return True
-
-    # generic
-    if proc:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    return True
 
 def focus_window_soft(widget):
     """Qtだけで“できるだけ”アクティブ＆フォーカスを渡す（Z順は変えない）"""
@@ -149,7 +61,6 @@ def bring_front_noactivate(widget):
     except Exception:
         # 非Windowsでも安全に無視
         pass
-
 
 
 def format_mmss(seconds: float) -> str:
@@ -187,26 +98,6 @@ def force_to_screen(widget: QWidget, screen):
         h.setScreen(screen)
     g = screen.geometry()
     widget.move(g.topLeft())
-# 既存クラス群の近くに追加
-class WhiteCoverWindow(QWidget):
-    """対象スクリーンを真っ白で覆う（最前面・全画面）"""
-    def __init__(self, screen=None, parent=None):
-        super().__init__(parent)
-        self._screen = screen
-        # 最前面・枠なし・フォーカス奪わない
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setStyleSheet("background:#ffffff;")
-
-    def show_cover(self):
-        scr = self._screen or QGuiApplication.primaryScreen()
-        g = scr.geometry()
-        self.setGeometry(g)
-        self.showFullScreen()
-        self.raise_()
-        win_force_topmost(self, True)
-
 class PreviewController(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -221,7 +112,6 @@ class PreviewController(QObject):
         self._white_timer = None
         self._white_keepalive = None  # ← 最前面維持タイマー
         self._front_keepalive = None   # ← 追加：ゲーム窓の押し上げタイマー
-
 
 
     # PreviewController.start を置き換え
@@ -286,9 +176,6 @@ class PreviewController(QObject):
         self._timer.start(int(interval_ms))
 
 
-
-
-
     def _tick(self):
         w = self._widget
         if not w:
@@ -299,7 +186,6 @@ class PreviewController(QObject):
             self.stop()
             return
         w.setWindowOpacity(op)
-
 
 
     def finalize(self):
@@ -338,7 +224,6 @@ class PreviewController(QObject):
             try: self._front_keepalive.stop()
             except Exception: pass
             self._front_keepalive = None
-
 
 
     def stop(self):
@@ -466,56 +351,9 @@ class PreviewController(QObject):
             try: self._white_keepalive.stop()
             except Exception: pass
             self._white_keepalive = None
-    def _bump_on_top(self):
-        if not self.isVisible(): return
-        self.raise_()
-        win_force_topmost(self, True)
-
-# （他の QWidget クラス定義の近くに追加）
 
 
-from PyQt5.QtWidgets import QDialog, QListWidget, QHBoxLayout, QComboBox
-from PyQt5.QtCore import QEventLoop, QThread, pyqtSignal
-import mido
-
-class _PreviewThread(QThread):
-    finished_once = pyqtSignal()
-
-    def __init__(self, midi_path, out_id, seconds=8, parent=None):
-        super().__init__(parent)
-        self.midi_path = midi_path
-        self.out_id = out_id
-        self.seconds = seconds
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def run(self):
-        try:
-            if self.out_id == -1:
-                return
-            pygame.midi.init()
-            out = pygame.midi.Output(self.out_id)
-            start = time.time()
-            for msg in mido.MidiFile(self.midi_path).play(meta_messages=True):
-                if self._stop or (time.time() - start) > self.seconds:
-                    break
-                if msg.type in ("note_on", "note_off"):
-                    status = 0x90 if msg.type == "note_on" else 0x80
-                    note = getattr(msg, "note", 0)
-                    vel = getattr(msg, "velocity", 0)
-                    out.write_short(status, note, vel)
-            out.close()
-        except Exception:
-            pass
-        finally:
-            self.finished_once.emit()
-# ---- 追加・置き換え：試聴なしの超シンプル選曲UI ----
-from PyQt5.QtWidgets import QDialog, QListWidget, QHBoxLayout, QComboBox, QFileDialog, QVBoxLayout, QPushButton, QLabel
-from PyQt5.QtCore import Qt
-import os
-
+# ---- 試聴なしのシンプルな選曲UI ----
 class SimpleSongSelectDialog(QDialog):
     """
     ・試聴なし
@@ -634,167 +472,36 @@ class SimpleSongSelectDialog(QDialog):
         self.selected_out_id = self._current_out_id()
         self.accept()
 
-class SongSelectDialog(QDialog):
-    def __init__(self, parent=None, seed_dirs=None):
-        super().__init__(parent)
-        self.setWindowTitle("楽曲選択")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
-        self.setMinimumSize(720, 420)
-        self.setModal(True)
-
-        # 左：曲リスト、右：操作
-        root = QHBoxLayout(self)
-
-        self.list = QListWidget(self)
-        root.addWidget(self.list, 2)
-
-        right = QVBoxLayout()
-        root.addLayout(right, 1)
-
-        # 難易度
-        self.diff = QComboBox(self); self.diff.addItems(["Easy","Normal","Hard"])
-        right.addWidget(QLabel("難易度:", self))
-        right.addWidget(self.diff)
-
-        # MIDI出力デバイス選択
-        right.addWidget(QLabel("MIDI 出力:", self))
-        self.out_combo = QComboBox(self)
-        outs = list_midi_output_devices()
-        default_id = pick_default_midi_out_id()
-        self._id_by_index = []
-        sel_index = 0
-        for idx, (pid, pname) in enumerate(outs):
-            self.out_combo.addItem(f"[{pid}] {pname}")
-            self._id_by_index.append(pid)
-            if pid == default_id:
-                sel_index = idx
-        self.out_combo.setCurrentIndex(sel_index)
-        right.addWidget(self.out_combo)
-
-        # 操作ボタン
-        btn_preview = QPushButton("試聴", self)
-        btn_ok = QPushButton("決定", self)
-        btn_cancel = QPushButton("キャンセル", self)
-        for b in (btn_preview, btn_ok, btn_cancel): b.setMinimumHeight(40)
-        right.addWidget(btn_preview)
-        right.addWidget(btn_ok)
-        right.addWidget(btn_cancel)
-        right.addStretch(1)
-
-        # 候補一覧を埋める
-        paths = []
-        for folder in (seed_dirs or []):
-            if folder and os.path.isdir(folder):
-                for name in os.listdir(folder):
-                    if name.lower().endswith((".mid",".midi")):
-                        paths.append(os.path.join(folder, name))
-        # 重複は除去
-        seen = set()
-        for p in paths:
-            if p not in seen:
-                self.list.addItem(p)
-                seen.add(p)
-
-        # フィールド
-        self.selected_path = None
-        self.selected_diff = "Normal"
-        self.selected_out_id = default_id
-        self._preview_th = None
-        self._midi_inited=False
-
-        # イベント
-        btn_preview.clicked.connect(self._on_preview)
-        btn_ok.clicked.connect(self._on_ok)
-        btn_cancel.clicked.connect(self.reject)
-
-    def _current_out_id(self):
-        if not self._id_by_index:
-            return -1
-        i = self.out_combo.currentIndex()
-        return self._id_by_index[i] if 0 <= i < len(self._id_by_index) else -1
-
-    def _on_preview(self):
-        item = self.list.currentItem()
-        if not item:
-            return
-        path = item.text()
-        out_id = self._current_out_id()
-        # 既存プレビューを止める
-        if self._preview_th and self._preview_th.isRunning():
-            self._preview_th.stop(); self._preview_th.wait(300)
-        # 新規プレビュー
-        if not self._midi_inited:
-            try:
-                pygame.midi.init()
-                self._midi_inited = True
-            except Exception:
-                pass
-        self._preview_th = _PreviewThread(path, out_id, seconds=8, parent=self)
-        self._preview_th.finished_once.connect(lambda: None)
-        self._preview_th.start()
-
-    def _on_ok(self):
-        item = self.list.currentItem()
-        if not item:
-            return
-        self.selected_path = item.text()
-        self.selected_diff = self.diff.currentText()
-        self.selected_out_id = self._current_out_id()
-        # プレビュー止めて閉じる
-        if self._preview_th and self._preview_th.isRunning():
-            self._preview_th.stop(); self._preview_th.wait(300)
-        self.accept()
-        self._cleanup_midi()
-        self.accept()
- 
-    def _cleanup_midi(self):
-        try:
-            if self._preview_th and self._preview_th.isRunning():
-                self._preview_th.stop(); self._preview_th.wait(300)
-        except Exception:
-            pass
-        try:
-            if self._midi_inited:
-                pygame.midi.quit()
-                self._midi_inited = False
-        except Exception:
-            pass
-
-    def closeEvent(self, e):
-        try:
-            if self._preview_th and self._preview_th.isRunning():
-                self._preview_th.stop(); self._preview_th.wait(300)
-        except Exception:
-            pass
-        self._cleanup_midi()
-        super().closeEvent(e)
-
-
-
 class FinishBreakWindow(QWidget):
-    def __init__(self, title, on_confirm, screen=None, parent=None):
+    """休憩終了ボタン。on_resume を渡すと「ゲームを続ける」も表示する。"""
+    def __init__(self, title, on_confirm, screen=None, parent=None, on_resume=None):
         super().__init__(parent)
-        self._screen = screen
         self._on_confirm = on_confirm
+        self._on_resume = on_resume
 
-        # 閉じさせず常時最前面（×は出すなら closeEvent で握りつぶす）
+        # 閉じると次へ進む手段がなくなるため、×は出さない
         self.setWindowTitle(title)
-        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        self.setWindowFlags(
+            Qt.Tool | Qt.CustomizeWindowHint | Qt.WindowTitleHint | Qt.WindowStaysOnTopHint
+        )
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
+        lay = QVBoxLayout(self)
         btn = QPushButton("休憩終了（実行中の処理を停止）", self)
         btn.setStyleSheet("font-size: 24px; padding: 12px 16px;")
         btn.clicked.connect(self._handle_confirm)
-
-        lay = QVBoxLayout(self)
         lay.addWidget(btn)
-        self.setLayout(lay)
-        self.setFixedSize(420, 120)
+
+        self.resume_button = None
+        if on_resume:
+            self.resume_button = QPushButton("ゲームを続ける（画面を元に戻す）", self)
+            self.resume_button.setStyleSheet("font-size: 18px; padding: 8px 16px;")
+            self.resume_button.clicked.connect(self._handle_resume)
+            lay.addWidget(self.resume_button)
+        self.setFixedSize(420, 180 if on_resume else 120)
 
         # 表示位置：指定スクリーン右上
-        scr = self._screen or (self.parent().windowHandle().screen() if self.parent() and self.parent().windowHandle() else None)
-        scr = scr or QGuiApplication.primaryScreen()
-        g = scr.availableGeometry()
+        g = (screen or QGuiApplication.primaryScreen()).availableGeometry()
         self.move(g.right() - self.width() - 12, g.top() + 12)
 
         # 念押しで最前面キープ（穏やかに）
@@ -804,25 +511,22 @@ class FinishBreakWindow(QWidget):
         self._ontop.start(1000)
 
     def _handle_confirm(self):
-        try:
-            if callable(self._on_confirm):
-                self._on_confirm()
-        finally:
-            self.close()
+        # 先に閉じる（後続のダイアログを開いている間、ボタンを残さない）
+        self.close()
+        self._on_confirm()
+
+    def _handle_resume(self):
+        self.resume_button.hide()
+        self.setFixedSize(420, 120)
+        self._on_resume()
 
     def closeEvent(self, e):
-        # ×を押しても閉じないで最前に戻すなら以下の2行を有効化
-        # e.ignore()
-        # QTimer.singleShot(0, self.raise_)
-        # → 今回は閉じてもよい運用にしておく
-        try:
-            if hasattr(self, "_ontop") and self._ontop:
-                self._ontop.stop()
-        except Exception:
-            pass
+        # Alt+F4 などでは閉じない
+        if e.spontaneous():
+            e.ignore()
+            return
+        self._ontop.stop()
         super().closeEvent(e)
-
-
 
 
 class PomodoroGameLauncher(QWidget):
@@ -836,84 +540,115 @@ class PomodoroGameLauncher(QWidget):
         self._rest_ended_at = None   # 休憩タイマーが0になった時刻
         self.session_round = 0  # 何回目のセッションか
         self.enable_fade_on_break_end = True  # 残り1分で透明化するかどうか
+        self.hide_timer_on_work = False   # 作業タイマーを隠した状態で始めるか
+        self.hide_timer_on_break = False  # 休憩タイマーを隠した状態で始めるか
+        self.timer_win = None
+        self._runinfo = None        # 起動中のスクリプト / アプリ
+        self._fade_started = False  # 今回の休憩で画面の透明化を始めたか
         self.preview=PreviewController(parent=self)
         
     def _shutdown_all(self):
         """終了時の後始末を一箇所に集約"""
+        self._close_timer()
         # すべてのゲーム・プレビューを閉じる
         self._close_game_windows()
 
-        # タイマー/休憩ボタンも閉じる
-        for name in ('timer_win', 'break_button_win'):
+        for name in ('finish_break_win', 'white_cover'):
             w = getattr(self, name, None)
             if w:
-                try: w.close()
-                except Exception: pass
+                w.close()
                 setattr(self, name, None)
 
+        self.preview.stop_whiteout_others()
         # 起動中の外部プロセスがあれば終了
-        if hasattr(self, 'proc') and self.proc:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
-            except Exception:
-                try: self.proc.kill()
-                except Exception: pass
-            self.proc = None
-        if hasattr(self, 'preview') and self.preview:
-            self.preview.stop_whiteout_others()
-            self.preview.stop()
+        self._stop_external()
+
+    def _close_timer(self):
+        if self.timer_win:
+            self.timer_win.dismiss()
+            self.timer_win = None
+
+    def _open_timer(self, duration, on_finish, *, start_hidden, one_minute_cb=None):
+        self._close_timer()
+        self.timer_win = TimerWindow(
+            duration,
+            on_finish,
+            on_manual_close=self._really_quit,
+            screen=self._target_screen(),
+            one_minute_cb=one_minute_cb,
+            start_hidden=start_hidden,
+        )
+        self.timer_win.show_current()
+        # ゲームや白画面の表示が落ち着いた後にも、もう一度前面へ
+        for delay in (0, 80):
+            QTimer.singleShot(delay, self._bring_timer_front)
+
+    def _bring_timer_front(self):
+        if self.timer_win:
+            self.timer_win.bring_to_front()
+
+    def _start_work_timer(self, finish_cb):
+        self._open_timer(
+            self.work_duration,
+            lambda: self._on_work_timer_finish(finish_cb),
+            start_hidden=self.hide_timer_on_work,
+        )
+        self.hide()
+
+    def _start_rest_timer(self, one_minute_cb=None):
+        self._open_timer(
+            self.rest_duration,
+            self.on_break_end,
+            start_hidden=self.hide_timer_on_break,
+            one_minute_cb=one_minute_cb,
+        )
+
+    def _stop_external(self):
+        """起動中のスクリプト / アプリを停止し、結果を返す（なければ None）"""
+        run, self._runinfo = self._runinfo, None
+        return stop_external(run) if run else None
     # PomodoroGameLauncher 内（メソッドのどこかに追加）
     
 
 
-
-    def _confirm_stop_runner(self, kind: str):
-            # --- 追加：休憩終了ボタンが押されるまでの超過休憩時間を表示 ---
+    def _finish_break(self, stop):
+        """休憩終了ボタンが押されたとき：超過した休憩時間を記録して停止処理へ"""
         if self._rest_ended_at is not None:
             overrun_rest = time.time() - self._rest_ended_at
             print(f"[Overrun] 休憩超過時間: {format_mmss(overrun_rest)}")
             self._rest_ended_at = None
+        stop()
 
-        """FinishBreakWindow のボタンで呼ばれる停止実行ヘルパ"""
-        try:
-            if kind == "script":
-                self.stop_script()
-            elif kind == "app_or_exe":
-                self.stop_app_or_exe()
-            elif kind == "exe":  # 互換
-                self.stop_app_or_exe()
-            elif kind == "white":
-                self.stop_white_only()
-            elif kind == "game":  # ← 追加: ゲーム手動終了
-                self.stop_game()
-        except Exception:
-            pass
-    def stop_app_or_exe(self):
-        # _runinfo 経由でOSごとの終了
-        if hasattr(self, "_runinfo") and self._runinfo:
-            try:
-                quit_external(self._runinfo)
-            except Exception:
-                pass
-            self._runinfo = None
-
-        notice = QLabel("休憩終了！アプリ/EXEを停止しました。")
+    def _notify_then_restart(self, text, duration_ms=2000):
+        notice = QLabel(text)
         notice.setWindowFlags(Qt.WindowStaysOnTopHint)
         notice.setAlignment(Qt.AlignCenter)
         notice.setStyleSheet("font-size:18px;padding:10px;")
         notice.show()
+
         def finish_notice():
             notice.close()
             self.restart_cycle()
-        QTimer.singleShot(2000, finish_notice)
-        
+        QTimer.singleShot(duration_ms, finish_notice)
+
+    def stop_runner(self):
+        """休憩終了ボタンで呼ばれる：起動したスクリプト / アプリを停止"""
+        target = "スクリプト" if self.mode == "スクリプト実行" else "アプリ"
+        result = self._stop_external()
+        if result == STOPPED:
+            self._notify_then_restart(f"休憩終了！{target}を停止しました。")
+        elif result == ALREADY_EXITED:
+            self._notify_then_restart(
+                f"休憩終了！起動した{target}のプロセスはすでに終了していました。\n"
+                "画面が残っている場合は、手動で閉じてください。", 4000)
+        else:
+            self._notify_then_restart(
+                f"{target}を停止できませんでした。手動で閉じてください。", 4000)
     def _select_app_or_exe(self):
         """
         mac: .app（バンドル）を選ぶ。Windows: .exe を選ぶ。
         戻り値: 選択されたパス or None
         """
-        from PyQt5.QtWidgets import QFileDialog
         if sys.platform == "darwin":
             dlg = QFileDialog(self, "起動するアプリを選択")
             dlg.setDirectory("/Applications")
@@ -934,8 +669,6 @@ class PomodoroGameLauncher(QWidget):
                 if files:
                     return files[0]
             return None
-
-
 
 
     def closeEvent(self, e):
@@ -970,7 +703,6 @@ class PomodoroGameLauncher(QWidget):
                 pass
             delattr(self, 'break_button_win')
             
-    from PyQt5.QtWidgets import QInputDialog  # 既にimport済みならOK
 
     # 大きめの整数入力ダイアログ
     def _big_get_int(self, title, label, default=0, minimum=0, maximum=999, step=1):
@@ -996,7 +728,6 @@ class PomodoroGameLauncher(QWidget):
         return dlg.intValue(), bool(ok)
 
     def _big_get_item(self, title, label, items, current_index=0, editable=False):
-        from PyQt5.QtWidgets import QInputDialog
 
         dlg = QInputDialog(self)
         dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
@@ -1034,7 +765,6 @@ class PomodoroGameLauncher(QWidget):
         h = self.windowHandle()
         s = h.screen() if h else None
         if not s:
-            from PyQt5.QtGui import QGuiApplication, QCursor
             s = QGuiApplication.screenAt(QCursor.pos())
         return s or QGuiApplication.primaryScreen()
     # PomodoroGameLauncher 内に追加
@@ -1043,6 +773,8 @@ class PomodoroGameLauncher(QWidget):
         w = getattr(self, 'game_window', None) or getattr(self, 'tetris_window', None)
         if not w:
             return
+
+        self._fade_started = True
 
         # 残り時間が60秒未満なら、その分だけでフェード（割り込み再生でもOK）
         duration_ms = max(1, int(remaining_sec) * 1000)
@@ -1060,14 +792,8 @@ class PomodoroGameLauncher(QWidget):
             input_through=True
         )
             # ★ 追加：フェード開始直後にタイマーを“二段”で最前へ押し上げ
-        if getattr(self, "timer_win", None):
-            QTimer.singleShot(0,  lambda: bring_front_noactivate(self.timer_win))
-            QTimer.singleShot(80, lambda: bring_front_noactivate(self.timer_win))
-
-
-
-
-
+        for delay in (0, 80):
+            QTimer.singleShot(delay, self._bring_timer_front)
 
 
     def initUI(self):
@@ -1094,6 +820,7 @@ class PomodoroGameLauncher(QWidget):
             "  2. 作業タイマー終了後、右上の［休憩を開始する］を押す\n"
             "  3. 選んだモード（ミニゲーム等）が全画面で起動\n"
             "  4. 休憩終了が近づくと画面が透過し、作業へ戻れます\n"
+            "  ※ タイマーは［隠す］で消し、［⏱］でいつでも再表示できます\n"
             "\n"
             "■ 操作キー\n"
             "  ・音楽ゲーム : D / F / J / K（4レーン）\n"
@@ -1115,7 +842,7 @@ class PomodoroGameLauncher(QWidget):
         # ★追加：キャンセル時に初期画面へ戻す共通処理
     def _cancel_to_home(self):
         # 一時状態をクリア（残っていても害はないけど念のため）
-        for attr in ('mode','work_duration','rest_duration','midi_path','script_path','exe_path'):
+        for attr in ('mode','work_duration','rest_duration','midi_path','script_path','app_path'):
             if hasattr(self, attr):
                 try:
                     delattr(self, attr)
@@ -1160,51 +887,37 @@ class PomodoroGameLauncher(QWidget):
         )
         if not ok_fade: self._cancel_to_home(); return
         self.enable_fade_on_break_end = (fade_choice == "透明にする")
+
+        # タイマーを隠して始めるか（開始後も［隠す］/［⏱］でいつでも切り替え可能）
+        timer_choices = [
+            "作業中も休憩中も表示する",
+            "作業中だけ隠す",
+            "休憩中だけ隠す",
+            "作業中も休憩中も隠す",
+        ]
+        current = int(self.hide_timer_on_work) + 2 * int(self.hide_timer_on_break)
+        timer_choice, ok_timer = self._big_get_item(
+            "タイマー表示設定",
+            "タイマーの表示（途中でも切り替えられます）",
+            timer_choices, current, False
+        )
+        if not ok_timer: self._cancel_to_home(); return
+        selected = timer_choices.index(timer_choice)
+        self.hide_timer_on_work = selected in (1, 3)
+        self.hide_timer_on_break = selected in (2, 3)
         
        # ↓↓↓ 以下は「モード選択＆ファイル選択」部分を関数化して呼ぶように変更
         finish_cb = self._choose_mode_and_target()
         if not finish_cb:
             self._cancel_to_home(); return
 
-        self.timer_win = TimerWindow(self.work_duration, lambda: self._on_work_timer_finish(finish_cb))
-        self.timer_win.show()
-        self.hide()
+        self._start_work_timer(finish_cb)
+
     def _on_work_timer_finish(self, cb):
         # 作業タイマーが0になった瞬間の時刻を記録
         self._work_ended_at = time.time()
         cb()  # 既存の後続処理（曲選択UIや break ボタン表示など）
 
-    # 追加：デモ用に .mid / .midi を自動選曲
-    def _find_demo_midi(self):
-        # 1) 環境変数が指定されていたら最優先
-        p = os.environ.get("45秒で何ができる")
-        if p and os.path.isfile(p):
-            return p
-
-        # 2) このスクリプトとカレントの 'music' を探す
-        candidates = []
-        for folder in (os.path.join(os.path.dirname(__file__), "music"),
-                       os.path.join(os.getcwd(), "music")):
-            if os.path.isdir(folder):
-                for name in os.listdir(folder):
-                    if name.lower().endswith((".mid", ".midi")):
-                        candidates.append(os.path.join(folder, name))
-
-        if candidates:
-            try:
-                return candidates[0]   # デモはランダム
-            except Exception:
-                return candidates[0]              # 念のため先頭
-
-        # 3) 見つからなければプロジェクト配下をざっと探索（最初に見つかった1件）
-        for root, _, files in os.walk(os.path.dirname(__file__)):
-            for name in files:
-                if name.lower().endswith((".mid", ".midi")):
-                    return os.path.join(root, name)
-
-        return None
-        
-        
     def _choose_mode_and_target(self):
         # モード選択（キャンセルなら None 返す）
         # mode, ok_mode = QInputDialog.getItem(... を置き換え）
@@ -1219,7 +932,6 @@ class PomodoroGameLauncher(QWidget):
 
         if self.mode == "音楽ゲーム":
             # 曲選択ダイアログを開く
-            import os
             seed = [
                 os.path.join(os.path.dirname(__file__), "music"),
                 os.path.join(os.getcwd(), "music")
@@ -1244,6 +956,16 @@ class PomodoroGameLauncher(QWidget):
             return self.start_tetris
 
         elif self.mode == "スクリプト実行":
+            self.python_command = find_python_command()
+            if not self.python_command:
+                box = QMessageBox(
+                    QMessageBox.Warning, "Python が見つかりません",
+                    "スクリプト実行には Python のインストールが必要です。\n"
+                    "インストール時に「Add Python to PATH」を有効にしてください。",
+                    QMessageBox.Ok, self)
+                box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+                box.exec_()
+                return None
             dlg = QFileDialog(self, "実行する Python スクリプトを選択")
             dlg.setNameFilter("Python Files (*.py)")
             dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
@@ -1261,37 +983,12 @@ class PomodoroGameLauncher(QWidget):
             chosen = self._select_app_or_exe()
             if not chosen:
                 return None
-            # プラットフォーム別に保存するフィールドを分ける（後段の起動で使う）
-            if sys.platform == "darwin":
-                self.app_path = chosen
-                self.exe_path = None
-            else:
-                self.exe_path = chosen
-                self.app_path = None
+            self.app_path = chosen
             return self.prepare_runner_break
         
         # PomodoroGameLauncher 内
     def _really_quit(self):
-        # まだ残ってるタイマーやゲーム窓を確実に閉じる
-        try:
-            if hasattr(self, 'timer_win') and self.timer_win:
-                self.timer_win.close()
-        except Exception:
-            pass
-        self._close_game_windows()
-
-        # バックグラウンド起動中のスクリプト/EXEがあれば止める
-        if hasattr(self, 'proc'):
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
-
-        # アプリを終了
+        self._shutdown_all()
         QApplication.instance().quit()
 
     def prepare_runner_break(self):
@@ -1335,39 +1032,10 @@ class PomodoroGameLauncher(QWidget):
             if not finish_cb:
                 self._cancel_to_home(); return
 
-            self.timer_win = TimerWindow(self.work_duration, finish_cb)
-            self.timer_win.show()
-            self.close()
+            self._start_work_timer(finish_cb)
         else:
             # 時間を再入力（最初から）
             self.setup_session()
-    # PomodoroGameLauncher 内に追加
-    def prepare_whiteout_break(self):
-        # 念のため既存のプレビュー/白オーバーレイ/ゲーム窓は閉じる
-        try:
-            self.preview.stop_whiteout_others()
-        except Exception:
-            pass
-        self._close_game_windows()
-
-        scr = self._target_screen()
-        self.break_button_win = BreakButtonWindow(
-            self.start_white_only,           # 押されたら白画面ON→タイマー開始
-            on_manual_close=self._really_quit,
-            screen=scr,
-            parent=self
-        )
-        self.break_button_win.show()
-        self.break_button_win.raise_()
-
-
-
-
-
- 
-    def start_work_timer(self):
-        pass
-
     def start_game_preview(self):
         self._close_game_windows()
         try:
@@ -1375,27 +1043,16 @@ class PomodoroGameLauncher(QWidget):
         except Exception:
             pass
         out_id = getattr(self, "midi_out_id", pick_default_midi_out_id())
-        # ここを preview_mode=False に
-        self.game_window = MidiGame(self.midi_path, preview_mode=False,difficulty=getattr(self,"difficulty","Normal"), midi_out_id=out_id)
-        # self.game_window.showFullScreen()
-            # MidiGame のシグネチャに合わせて安全に渡す
-        diff = getattr(self, "difficulty", "Normal")
-        try:
-            self.game_window = MidiGame(self.midi_path,
-                                    preview_mode=False,
-                                    difficulty=diff,
-                                    midi_out_id=out_id)
-        except TypeError:
-        # 古い MidiGame で引数が無い場合
-            self.game_window = MidiGame(self.midi_path, preview_mode=False)
-        
+        self.game_window = MidiGame(
+            self.midi_path,
+            preview_mode=False,
+            difficulty=self.difficulty,
+            midi_out_id=out_id,
+        )
+
         scr = self._target_screen()  # ★ ランチャーのいる画面
         # プレビュー（全画面・フェード）
         self.preview.start(self.game_window, fullscreen=True,screen=scr)
-            # ★ プレビュー窓を出した“後”に、タイマーをもう一度前面へ
-        QTimer.singleShot(50, lambda: getattr(self, "timer_win", None) and bring_front_noactivate(self.timer_win))
-        for delay in (50, 250):
-            QTimer.singleShot(delay, lambda: getattr(self, "timer_win", None) and bring_front_noactivate(self.timer_win))
     # ★ ゲーム以外のすべての画面を白でフェード
         self.preview.start_whiteout_others(self.game_window,  host_screen=scr,include_host=False,)
         scr = self._target_screen()
@@ -1419,8 +1076,6 @@ class PomodoroGameLauncher(QWidget):
         scr = self._target_screen()  # ★ ランチャーのいる画面
         # プレビュー（全画面・フェード）
         self.preview.start(self.tetris_window, fullscreen=True,screen=scr)
-            # ★ プレビュー窓を出した“後”に、タイマーをもう一度前面へ
-        QTimer.singleShot(50, lambda: getattr(self, "timer_win", None) and bring_front_noactivate(self.timer_win))
         # ★ ゲーム以外のすべての画面を白でフェード
         self.preview.start_whiteout_others(self.tetris_window,  host_screen=scr,include_host=False,)
         scr = self._target_screen()
@@ -1433,42 +1088,6 @@ class PomodoroGameLauncher(QWidget):
         )
         self.break_button_win.show()
         self.break_button_win.raise_()
-    # PomodoroGameLauncher 内に追加
-    def start_white_only(self):
-        # まず休憩開始ボタンを閉じる
-        try:
-            if hasattr(self, 'break_button_win') and self.break_button_win:
-                self.break_button_win.close()
-        except Exception:
-            pass
-
-        # ホスト（今いる画面）を真っ白で覆う
-        scr = self._target_screen()
-        self.white_cover = WhiteCoverWindow(screen=scr, parent=self)
-        self.white_cover.show_cover()
-
-        # 他モニタも白で覆う（既存のホワイトアウト機構を流用）
-        # host_widget=white_cover / include_host=False で、他モニタのみ白100%
-        self.preview.start_whiteout_others(
-            host_widget=self.white_cover,
-            host_screen=scr,
-            include_host=False,         # ホストは self.white_cover が覆う
-            start_opacity=1.0,
-            end_opacity=1.0,
-            duration_ms=1,
-            interval_ms=50
-        )
-
-        # タイマー開始（通常と同じ）
-        self.timer_win = TimerWindow(
-            self.rest_duration,
-            self.on_break_end,          # 0になったら「休憩終了」ボタンを出す分岐へ
-            screen=scr,
-            one_minute_cb=self._start_return_to_work_fade if self.enable_fade_on_break_end else None  # ※enable_fade_on_break_end で制御
-        )
-        self.timer_win.show()
-        QTimer.singleShot(0, lambda: bring_front_noactivate(self.timer_win))
-        self.timer_win.raise_()
     def prepare_white_only(self):
         """ゲーム無しの白カバー専用モード：まずは『休憩を開始する』ボタンだけ出す"""
         try:
@@ -1503,7 +1122,9 @@ class PomodoroGameLauncher(QWidget):
         # 画面を真っ白で覆う（クラス不要のインライン実装）
         scr = self._target_screen()
         self.white_cover = QWidget(
-            None, Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+            None,
+            Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus  # クリックされてもタイマーより前に出ない
         )
         self.white_cover.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.white_cover.setFocusPolicy(Qt.NoFocus)
@@ -1525,101 +1146,49 @@ class PomodoroGameLauncher(QWidget):
         )
 
         # 休憩タイマー（終了時 on_break_end → 確認ダイアログへ）
-        self.timer_win = TimerWindow(self.rest_duration, self.on_break_end, screen=scr)
-        self.timer_win.show()
-        QTimer.singleShot(0, lambda: bring_front_noactivate(self.timer_win))
-
+        self._start_rest_timer()
 
 
     # start_break_timer の中では既存の enable_interaction を呼んでいるので
     # テトリスも同様に操作可能になります
 
 
+    def _make_game_playable(self):
+        """ゲームを不透明な全画面に戻し、キー入力できるようにする"""
+        self.preview.finalize()
+        host = getattr(self, 'game_window', None) or getattr(self, 'tetris_window', None)
+        if host is not None:
+            win_force_topmost(host, False)
+            host.enable_interaction()
+            focus_window_soft(host)
+        return host
+
     def start_break_timer(self):
         if self._work_ended_at is not None:
             overrun_work = time.time() - self._work_ended_at
             print(f"[Overrun] 作業超過時間: {format_mmss(overrun_work)}")
             self._work_ended_at = None
-        if getattr(self, 'mode', '') in ('スクリプト実行', 'アプリ/EXE実行'):
-            # 先に休憩ボタンを閉じる
-            try:
-                if hasattr(self, 'break_button_win') and self.break_button_win:
-                    self.break_button_win.close()
-            except Exception:
-                pass
+        self._fade_started = False
 
-            # 起動
+        if self.mode in ('スクリプト実行', 'アプリ/EXE実行'):
+            # 先に休憩ボタンを閉じる
+            if getattr(self, 'break_button_win', None):
+                self.break_button_win.close()
             try:
                 if self.mode == 'スクリプト実行':
-                    self.proc = subprocess.Popen([sys.executable, self.script_path])
+                    self._runinfo = launch_script(self.python_command, self.script_path)
                 else:
-                    # アプリ/EXE 実行
-                    if sys.platform == "darwin":
-                        # mac は open で .app を起動
-                        self.proc = subprocess.Popen(["open", self.app_path])
-                    else:
-                        self.proc = subprocess.Popen([self.exe_path])
-            except Exception as e:
-                notice = QLabel(f"起動に失敗しました: {e}")
-                notice.setWindowFlags(Qt.WindowStaysOnTopHint)
-                notice.setAlignment(Qt.AlignCenter)
-                notice.setStyleSheet("font-size:18px;padding:10px;")
-                notice.show()
-                QTimer.singleShot(2500, notice.close)
-                self._prompt_next_session()
+                    self._runinfo = launch_app(self.app_path)
+            except OSError as e:
+                self._notify_then_restart(f"起動に失敗しました: {e}", 2500)
                 return
-
-            # タイマー開始（従来どおり）
-            scr = self._target_screen()
-            self.timer_win = TimerWindow(self.rest_duration, self.on_break_end, screen=scr)
-            self.timer_win.show()
-            self.timer_win.raise_()
+            self._start_rest_timer()
             return
 
-
         # プレビュー終了→操作可へ
-        self.preview.finalize()
-        
-        host = getattr(self, 'game_window', None) or getattr(self, 'tetris_window', None)
-        if host is not None:
-            activate_for_input(host)
-
-        # ★ finalize が内部でゲームをTopMostにした直後に、タイマーを先に確保
-        # （あとで self.timer_win を作るので、その直後にももう一度押し上げる）
-        QTimer.singleShot(0, lambda: getattr(self, "timer_win", None) and bring_front_noactivate(self.timer_win))
-        scr = self._target_screen()  # ★ ランチャーのいる画
-            # 既存の白オーバーレイがあれば一旦消す
-        try:
-            self.preview.stop_whiteout_others()
-        except Exception:
-            pass
-
-        gw = getattr(self, 'game_window', None)
-        if gw is not None:
-            try:
-                win_force_topmost(gw, False)
-            except Exception:
-                pass
-            # ゲーム側はフォーカス確保など最小限
-            try:
-                gw.enable_interaction()
-            except Exception:
-                pass
-            focus_window_soft(gw)
-
-        tw = getattr(self, 'tetris_window', None)
-        if tw is not None:
-            try:
-                tw.enable_interaction()
-            except Exception:
-                pass
-            focus_window_soft(gw)
-            
-            # どのウィンドウをホストにするか（音ゲー優先、なければテトリス）
-        host = getattr(self, 'game_window', None) or getattr(self, 'tetris_window', None)
+        host = self._make_game_playable()
 
         # 他モニターを“即”100%白に（フェードなし）
-        # start_opacity=end_opacity=1.0 かつ duration_ms=1 で瞬時に白
         self.preview.start_whiteout_others(
             host_widget=host,
             include_host=False,
@@ -1628,139 +1197,53 @@ class PomodoroGameLauncher(QWidget):
             duration_ms=1,
             interval_ms=50
         )
-
-        self.timer_win = TimerWindow(
-        self.rest_duration,
-        self.on_break_end,
-        screen=scr,
-        one_minute_cb=self._start_return_to_work_fade if self.enable_fade_on_break_end else None)
-        self.timer_win.show()
-        QTimer.singleShot(0, lambda: bring_front_noactivate(self.timer_win))
-        QTimer.singleShot(80, lambda: bring_front_noactivate(self.timer_win))
-        self.timer_win.raise_()  # 常に最前面
+        self._start_rest_timer(
+            self._start_return_to_work_fade if self.enable_fade_on_break_end else None)
 
 
     def on_break_end(self):
         self._rest_ended_at = time.time()
-        try:
-            # ゲーム以外の休憩（ホワイトアウトなど）の場合はここで止めたりするが
-            # ゲームの場合は「遊び続けたい」要望があるので、STOPせずにボタンだけ出す
-            pass
-        except Exception:
-            pass
 
-        # まずBreakボタン（開始用）があれば閉じる
-        if hasattr(self, 'break_button_win') and self.break_button_win:
-            try: self.break_button_win.close()
-            except Exception: pass
-            self.break_button_win = None
+        title = "休憩終了"
+        on_resume = None
+        if self.mode in ("スクリプト実行", "アプリ/EXE実行"):
+            stop = self.stop_runner
+        elif self.mode == "ホワイトアウト":
+            stop = self.stop_white_only
+        else:
+            # ゲームは自動では閉じず、遊び続けられるようにする。
+            # 透明化済みなら作業へ戻っている可能性があるため、勝手には画面を戻さず
+            # 「ゲームを続ける」が押されたときだけ戻す。
+            self.preview.stop_whiteout_others()
+            title = "休憩終了（ゲームを閉じる）"
+            stop = self.stop_game
+            if self._fade_started:
+                on_resume = self._make_game_playable
 
-        scr = self._target_screen()
-
-        # スクリプト実行 → 「休憩終了」ボタンで止める
-        if getattr(self, "mode", "") == "スクリプト実行" and getattr(self, "proc", None):
-            self.finish_break_win = FinishBreakWindow(
-                "休憩終了",
-                on_confirm=lambda: self._confirm_stop_runner("script"),
-                screen=scr,
-                parent=self
-            )
-            self.finish_break_win.show()
-            return
-
-        # アプリ/EXE 実行 → 「休憩終了」ボタンで止める
-        if getattr(self, "mode", "") == "アプリ/EXE実行" and getattr(self, "proc", None):
-            self.finish_break_win = FinishBreakWindow(
-                "休憩終了",
-                on_confirm=lambda: self._confirm_stop_runner("exe"),
-                screen=scr,
-                parent=self
-            )
-            self.finish_break_win.show()
-            return
-
-        # ホワイトアウトは既存
-        if getattr(self, "mode", "") == "ホワイトアウト" and hasattr(self, "white_cover") and self.white_cover:
-            self.finish_break_win = FinishBreakWindow(
-                "休憩終了",
-                on_confirm=lambda: self._confirm_stop_runner("white"),
-                screen=scr,
-                parent=self
-            )
-            self.finish_break_win.show()
-            return
-
-        # ★ 追加：音楽ゲーム / テトリス の場合も「休憩終了」ボタンを出し、自動終了しない
-        current_mode = getattr(self, "mode", "")
-        if current_mode in ("音楽ゲーム", "テトリス"):
-            # ここでは game_window / tetris_window を閉じない
-            # 一応プレビュー白抜きなどは解除しておくと見やすいかも（好みによる）
-            try:
-                self.preview.stop_whiteout_others()
-            except Exception:
-                pass
-            
-            self.finish_break_win = FinishBreakWindow(
-                "休憩終了（ゲームを閉じる）",
-                on_confirm=lambda: self._confirm_stop_runner("game"),
-                screen=scr,
-                parent=self
-            )
-            self.finish_break_win.show()
-            # ゲームウィンドウたちを最前面解除したり、フォーカスを維持したりする
-            # 現状はそのまま（FinishWindowがさらに上に来るはず）
-            return
-
-        # それ以外の謎モードや通常時はこれまで通り即終了
-        self._close_game_windows()
-        self._prompt_next_session()
+        self.finish_break_win = FinishBreakWindow(
+            title,
+            on_confirm=lambda: self._finish_break(stop),
+            screen=self._target_screen(),
+            parent=self,
+            on_resume=on_resume,
+        )
+        self.finish_break_win.show()
 
     def stop_game(self):
         """休憩終了ボタンで呼ばれる：ゲームウィンドウを閉じる"""
         self._close_game_windows()
-        
-        # 完了通知
-        notice = QLabel("休憩終了！ゲームを閉じました。")
-        notice.setWindowFlags(Qt.WindowStaysOnTopHint)
-        notice.setAlignment(Qt.AlignCenter)
-        notice.setStyleSheet("font-size:18px;padding:10px;")
-        notice.show()
-        def finish_notice():
-            try: notice.close()
-            except: pass
-            self.restart_cycle()
-        QTimer.singleShot(1500, finish_notice)
+        self._notify_then_restart("休憩終了！ゲームを閉じました。", 1500)
 
         
         
     # PomodoroGameLauncher 内に追加
     def stop_white_only(self):
-        # 他モニタの白オーバーレイ解除
-        try:
-            self.preview.stop_whiteout_others()
-        except Exception:
-            pass
-        # ホストの白カバー閉じる
-        try:
-            if hasattr(self, 'white_cover') and self.white_cover:
-                self.white_cover.close()
-        except Exception:
-            pass
+        """休憩終了ボタンで呼ばれる：すべての白画面を閉じる"""
+        self.preview.stop_whiteout_others()
+        if self.white_cover:
+            self.white_cover.close()
         self.white_cover = None
-        self.restart_cycle()
-
-        # 完了通知（任意）
-        notice = QLabel("休憩終了！白画面を閉じました。")
-        notice.setWindowFlags(Qt.WindowStaysOnTopHint)
-        notice.setAlignment(Qt.AlignCenter)
-        notice.setStyleSheet("font-size:18px;padding:10px;")
-        notice.show()
-        QTimer.singleShot(1500, notice.close)
-
-        # 次のセッションへ
-        self.restart_cycle()
-
-
+        self._notify_then_restart("休憩終了！白画面を閉じました。", 1500)
 
 
     def restart_cycle(self):
@@ -1768,136 +1251,111 @@ class PomodoroGameLauncher(QWidget):
          # ここで次の動きを選択
         self._prompt_next_session()
     
-    def start_script(self):
-        self.proc = subprocess.Popen([sys.executable, self.script_path])
-        scr = self._target_screen()
-        self.timer_win = TimerWindow(self.rest_duration, self.on_break_end, screen=scr)
-        self.timer_win.show()
-
-
-
-
-    def stop_script(self):
-        """休憩終了後に呼ばれる：起動中のスクリプトを停止"""
-        if hasattr(self, 'proc'):
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        # 完了通知
-        notice = QLabel("休憩終了！スクリプトを停止しました。")
-        notice.setWindowFlags(Qt.WindowStaysOnTopHint)
-        notice.setAlignment(Qt.AlignCenter)
-        notice.setStyleSheet("font-size:18px;padding:10px;")
-        notice.show()
-        def finish_notice():
-            notice.close()
-            self.restart_cycle()
-        QTimer.singleShot(3000, finish_notice)
-    def start_exe(self):
-        self.proc = subprocess.Popen([self.exe_path])
-        scr = self._target_screen()
-        self.timer_win = TimerWindow(self.rest_duration, self.on_break_end, screen=scr)
-        self.timer_win.show()
-
-    def stop_exe(self):
-        """休憩終了後に呼ばれる：起動中の EXE（Windows）または App（mac）を停止"""
-        # まず起動プロセス(open や exe)を止める
-        if hasattr(self, 'proc') and self.proc:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
-            except Exception:
-                try: self.proc.kill()
-                except Exception: pass
-
-        # mac: 実アプリを終了させる（AppName.app -> "AppName" を quit）
-        if sys.platform == "darwin" and getattr(self, "app_path", None):
-            app_name = os.path.basename(self.app_path)
-            if app_name.lower().endswith(".app"):
-                app_name = app_name[:-4]
-            try:
-                subprocess.run(
-                    ["osascript", "-e", f'tell application "{app_name}" to quit'],
-                    check=False
-                )
-            except Exception:
-                pass
-
-        # 完了通知とセッション再スタート（従来どおり）
-        notice = QLabel("休憩終了！アプリ/EXEを停止しました。")
-        notice.setWindowFlags(Qt.WindowStaysOnTopHint)
-        notice.setAlignment(Qt.AlignCenter)
-        notice.setStyleSheet("font-size:18px;padding:10px;")
-        notice.show()
-        def finish_notice():
-            notice.close()
-            self.restart_cycle()
-        QTimer.singleShot(3000, finish_notice)
-
-
 class TimerWindow(QWidget):
-    def __init__(self, duration, on_finish=None,exit_on_manual_close=True,screen=None,parent=None,one_minute_cb=None):
+    """残り時間の表示。
+    隠している間も計測は続け、代わりに再表示用の小さなボタン（別ウィンドウ）を出す。
+    ※ bring_front_noactivate は隠れたウィンドウも表示してしまう（SWP_SHOWWINDOW）ため、
+       表示や前面化は必ず show_current() / bring_to_front() を通す。"""
+
+    def __init__(self, duration, on_finish=None, on_manual_close=None, screen=None,
+                 parent=None, one_minute_cb=None, start_hidden=False):
         super().__init__(parent)
         self.duration = duration
         self.on_finish = on_finish
-        self._screen = screen  
-        self.exit_on_manual_close = exit_on_manual_close # ← 追加：手動クローズなら終了する？
-        self._closing_programmatically = False    
-        self._one_minute_cb = one_minute_cb        # ← 追加
-        self._one_minute_fired = False     
+        self.on_manual_close = on_manual_close
+        self._screen = screen or QGuiApplication.primaryScreen()
+        self._closing_programmatically = False
+        self._one_minute_cb = one_minute_cb
+        self._one_minute_fired = False
         self.start_time = time.time()
-        self.initUI()
 
-    def initUI(self):
-        # TimerWindow.__init__ の initUI でフラグをこれに
-        self.setWindowFlags(
-            Qt.WindowStaysOnTopHint| Qt.WindowTitleHint | Qt.WindowCloseButtonHint
-        )
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)  # 表示してもフォーカスは奪わない
-        self.setFocusPolicy(Qt.NoFocus)
-        
-        # ★ 指定スクリーンの右上
-        scr = self._screen or (self.parent().windowHandle().screen() if self.parent() and self.parent().windowHandle() else None)
-        scr = scr or QGuiApplication.primaryScreen()
-        g = scr.availableGeometry()
-
-        # ウィンドウサイズを固定
-        self.resize(400, 120)
-        # 画面右上に移動（マージン10px）
-        screen_rect = QApplication.primaryScreen().availableGeometry()
-        x = g.right() - self.width() - 10
-        y = g.top() + 10
-        self.move(x, y)
-        self.label = QLabel("", self)
-        self.label.setAlignment(Qt.AlignCenter)
-        self.label.setStyleSheet("font-size: 48px;")
-
-        layout = QVBoxLayout()
-        layout.addWidget(self.label)
-        self.setLayout(layout)
+        self._time_hidden = start_hidden
+        self._init_ui()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_timer)
         self.timer.start(1000)
 
-    def showEvent(self, e):
-        super().showEvent(e)
-        bring_front_noactivate(self) 
+    def _init_ui(self):
+        # WindowDoesNotAcceptFocus: ボタンを押しても作業中のアプリやゲームの入力を奪わない
+        self.setWindowFlags(
+            Qt.Window | Qt.WindowStaysOnTopHint | Qt.WindowTitleHint
+            | Qt.WindowCloseButtonHint | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setWindowTitle("ブレイクゲート")
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)  # 表示してもフォーカスは奪わない
+        self.setFocusPolicy(Qt.NoFocus)
 
-    def _bump_on_top(self):
-        if not self.isVisible():
-            return
-        # フォーカスは奪わずに最前面へ
-        self.raise_()
-        win_force_topmost(self, True)   # ← これを追加
+        self.label = QLabel("", self)
+        self.label.setAlignment(Qt.AlignCenter)
+        self.label.setStyleSheet("font-size: 48px;")
+        self._show_remaining(self.duration)
 
+        self.hide_button = QPushButton("隠す", self)
+        self.hide_button.setStyleSheet("font-size: 16px; padding: 6px 10px;")
+        self.hide_button.setFocusPolicy(Qt.NoFocus)
+        self.hide_button.clicked.connect(lambda: self.set_time_hidden(True))
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(self.label, 1)
+        layout.addWidget(self.hide_button)
+
+        # 画面右上に表示（マージン10px）
+        self.setFixedSize(400, 120)
+        g = self._screen.availableGeometry()
+        self.move(g.right() - self.width() - 10, g.top() + 10)
+
+        # 隠している間だけ出す、再表示用のボタン
+        self.show_button = QPushButton("⏱")
+        self.show_button.setWindowFlags(
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.show_button.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.show_button.setAttribute(Qt.WA_AlwaysShowToolTips, True)
+        self.show_button.setFocusPolicy(Qt.NoFocus)
+        self.show_button.setToolTip("タイマーを表示")
+        self.show_button.setStyleSheet("font-size: 22px; padding: 0;")
+        self.show_button.setWindowOpacity(0.6)
+        self.show_button.setFixedSize(44, 44)
+        self.show_button.clicked.connect(lambda: self.set_time_hidden(False))
+
+    def set_time_hidden(self, hidden):
+        """残り時間の表示 / 非表示を切り替える（計測には影響しない）"""
+        self._time_hidden = hidden
+        self.show_current()
+
+    def show_current(self):
+        """現在の設定に合わせて、タイマーか再表示用ボタンのどちらかを出す"""
+        if self._time_hidden:
+            # タイマーを移動していた場合は、移動先の画面にボタンを出す
+            screen = (
+                QGuiApplication.screenAt(self.frameGeometry().center()) or self._screen
+            )
+            g = screen.availableGeometry()
+            # 最大化したウィンドウの×ボタンに重ならないよう、少し下に置く
+            self.show_button.move(g.right() - self.show_button.width() - 4, g.top() + 60)
+            self.show_button.show()
+            self.hide()
+        else:
+            self.show()
+            self.show_button.hide()
+        self.bring_to_front()
+
+    def bring_to_front(self):
+        """表示中の方だけを、フォーカスを奪わずに最前面へ"""
+        for w in (self, self.show_button):
+            if w.isVisible():
+                bring_front_noactivate(w)
+
+    def _show_remaining(self, remaining):
+        minutes, seconds = divmod(max(0, remaining), 60)
+        self.label.setText(f"{minutes:02}:{seconds:02}")
 
     def update_timer(self):
         elapsed = int(time.time() - self.start_time)
         remaining = self.duration - elapsed
-        
+
         # 残り1分になった瞬間に一度だけ呼ぶ（60秒未満の休憩なら即呼ぶ）
         if (not self._one_minute_fired) and (remaining <= 60):
             self._one_minute_fired = True
@@ -1906,22 +1364,33 @@ class TimerWindow(QWidget):
                     self._one_minute_cb(max(remaining, 0))  # 残り秒数を渡す
                 except Exception:
                     pass
-                
+
         if remaining <= 0:
-            self.timer.stop()
+            self.dismiss()
             if self.on_finish:
                 self.on_finish()
-            self._closing_programmatically = True
-            self.close()
             return
-        minutes = remaining // 60
-        seconds = remaining % 60
-        self.label.setText(f"{minutes:02}:{seconds:02}")
-        
+        self._show_remaining(remaining)
+        # 全画面の白画面やゲームに隠れて、再表示ボタンが押せなくなるのを防ぐ
+        self.bring_to_front()
+
+    def dismiss(self):
+        """アプリ側から閉じる（アプリは終了しない）"""
+        self._closing_programmatically = True
+        self.timer.stop()
+        self.show_button.close()
+        self.close()
+
     def closeEvent(self, e):
-        if not self._closing_programmatically and self.exit_on_manual_close:
-            QApplication.quit()
         super().closeEvent(e)
+        if not self._closing_programmatically:
+            self._closing_programmatically = True
+            self.timer.stop()
+            self.show_button.close()
+            if self.on_manual_close:
+                self.on_manual_close()
+            else:
+                QApplication.quit()
 
 class BreakButtonWindow(QWidget):
     def __init__(self, start_break_callback,on_manual_close=None,screen=None,parent=None):
@@ -1930,7 +1399,6 @@ class BreakButtonWindow(QWidget):
         # 常に最前面に表示
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.on_manual_close = on_manual_close  # ← 追加: 手動クローズ時の処理（クリーンアップ→終了）
-        self._closed_by_button = False
         # ボタン作成＆サイズ固定
         self.button = QPushButton('休憩を開始する', self)
         self.button.clicked.connect(start_break_callback)
@@ -1953,34 +1421,8 @@ class BreakButtonWindow(QWidget):
         win_force_topmost(self, True)   # ← これも追加
 
 
-
-    def initUI(self):
-        self.setWindowTitle("休憩開始")
-        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.WindowTitleHint)
-        self.resize(200, 100)
-        layout = QVBoxLayout()
-        self.button = QPushButton("休憩を開始する", self)
-        self.button.clicked.connect(self.start_break)
-        layout.addWidget(self.button)
-
-        self.setLayout(layout)
-
-    def start_break(self):
-        self.on_start_break()
-        self.close()
-        
-
-        
-    def _on_button_clicked(self):
-        # ボタンで閉じるときは終了しない
-        self._closed_by_button = True
-        try:
-            self._start_break_cb()
-        finally:
-            self.close()
-
     def closeEvent(self, e):
-        if (e.spontaneous() and not self._closed_by_button):
+        if e.spontaneous():
             if callable(self.on_manual_close):
                 self.on_manual_close()
             else:

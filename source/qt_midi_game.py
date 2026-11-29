@@ -242,9 +242,9 @@ class MidiGame(QWidget):
         f = self.windowFlags()
         if on:
             # 透過プレビュー：クリックは素通り・枠なし・最前面・Tool化
+            # （不透明度は PreviewController がフェードさせるので、ここでは変えない）
             f |= Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowStaysOnTopHint | Qt.Tool
             self.setWindowFlags(f)
-            self.setWindowOpacity(0.5)
             self.show()  # 反映
             _win_force_topmost(self, True)
         else:

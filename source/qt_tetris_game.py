@@ -32,56 +32,6 @@ class Block:
         self.row = 1
         self.col = 5
         
-    # ゲームクラス内（__init__の下あたり）に追加
-    def set_click_through(self, on: bool):
-        # 上位ウィンドウ
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, on)
-        # 子のView/Viewportも透過
-        if hasattr(self, "view"):
-            self.view.setAttribute(Qt.WA_TransparentForMouseEvents, on)
-            if self.view.viewport() is not None:
-                self.view.viewport().setAttribute(Qt.WA_TransparentForMouseEvents, on)
-
-        # トップレベルのウィンドウフラグ
-        f = self.windowFlags()
-        if on:
-            f |= Qt.FramelessWindowHint | Qt.WindowTransparentForInput
-            f &= ~Qt.WindowStaysOnTopHint
-        else:
-            f &= ~Qt.WindowTransparentForInput
-            # ここはお好みで。作業中は普通のWindowに戻す想定
-            f |= Qt.Window
-        self.setWindowFlags(f)
-
-        # フラグ反映（全画面のままならshowFullScreen、そうでなければshow）
-        if self.isFullScreen():
-            self.showFullScreen()
-        else:
-            self.show()
-
-        # show後にもう一度“念押し”で適用（ハンドル再生成対策）
-        QTimer.singleShot(0, lambda: self.setWindowFlags(self.windowFlags() | (Qt.WindowTransparentForInput if on else Qt.Widget)))
-
-
-    def _win_set_extransparent(widget):
-        # Windows専用：WS_EX_LAYERED | WS_EX_TRANSPARENT
-        try:
-            import ctypes, sys
-            if sys.platform != "win32":
-                return
-            hwnd = int(widget.winId())
-            GWL_EXSTYLE = -20
-            WS_EX_LAYERED = 0x00080000
-            WS_EX_TRANSPARENT = 0x00000020
-            user32 = ctypes.windll.user32
-            get = user32.GetWindowLongW
-            setl = user32.SetWindowLongW
-            style = get(hwnd, GWL_EXSTYLE)
-            setl(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
-        except Exception:
-            pass
-
-
     def _moveable(self, board, direction):
         drow, dcol = direction
         for r, c in self.shape:
@@ -296,47 +246,36 @@ class TetrisGame(QWidget):
         if self.current._moveable(self.board, [1, 0]):
             self.current.row += 1
         else:
-            self.current.place(self.board)
-            lines = [row for row in self.board if 0 not in row]
-            cleared = len(lines)
-            self.board = [row for row in self.board if 0 in row]
-            for _ in range(cleared):
-                self.board.insert(0, [0]*MAX_COL)
-            # レベル・スコア更新前のレベルを保持
-            old_level = self.record.level
-            self.record.update(cleared)
-            # レベルアップがあればタイマー再設定
-            if self.record.level > old_level:
-                self.timer.start(self.get_drop_interval())
-            
-            # ★ ここでクリア判定（40ライン到達）
-            if self.record.cleared >= CLEAR_LINES:
-                self._trigger_game_clear()
-                return
-            self.current = self.next_block
-            
-            # ゲームオーバー判定
-            for r, c in self.current.shape:
-                rr = self.current.row + r
-                cc = self.current.col + c
-                if 0 <= rr < MAX_ROW and 0 <= cc < MAX_COL and self.board[rr][cc] != 0:
-                    self._trigger_game_over()  
-                    # # ハイスコア更新
-                    # if self.record.score > self.highscore:
-                    #     self.highscore = self.record.score
-                    #     with open(HIGH_SCORE_FILE, 'w') as f:
-                    #         f.write(str(self.highscore))
-                    return
-            self.next_block = Block(random.randint(2, 8))
+            self._lock_current()
         self.render()
 
-    def _clear_lines(self):
-        new_board = [row for row in self.board if 0 in row]
-        lines = MAX_ROW - len(new_board)
-        for _ in range(lines):
-            new_board.insert(0, [0]*MAX_COL)
-        self.board = new_board
-        return lines
+    def _lock_current(self):
+        """現在のブロックを固定し、ライン消去と次のブロックへの交代まで行う"""
+        self.current.place(self.board)
+        remaining_rows = [row for row in self.board if 0 in row]
+        cleared = MAX_ROW - len(remaining_rows)
+        self.board = [[0]*MAX_COL for _ in range(cleared)] + remaining_rows
+
+        # レベルアップがあれば落下速度を更新
+        old_level = self.record.level
+        self.record.update(cleared)
+        if self.record.level > old_level:
+            self.timer.start(self.get_drop_interval())
+
+        # 40ライン到達でクリア
+        if self.record.cleared >= CLEAR_LINES:
+            self._trigger_game_clear()
+            return
+
+        self.current = self.next_block
+        # ゲームオーバー判定
+        for r, c in self.current.shape:
+            rr = self.current.row + r
+            cc = self.current.col + c
+            if 0 <= rr < MAX_ROW and 0 <= cc < MAX_COL and self.board[rr][cc] != 0:
+                self._trigger_game_over()
+                return
+        self.next_block = Block(random.randint(2, 8))
 
     def render(self):
         if self.game_over or self.game_clear:   # ← 修正
@@ -422,21 +361,19 @@ class TetrisGame(QWidget):
         elif key == Qt.Key_S:
             self.current.rotate(self.board, True)
         elif key == Qt.Key_Up:
+            # 長押しで次のブロックまで続けて落とさない
+            if e.isAutoRepeat():
+                return
             while self.current._moveable(self.board, [1, 0]):
                 self.current.row += 1
-            self.current.place(self.board)
+            # その場で次のブロックへ交代し、固定済みのブロックを動かせないようにする
+            self._lock_current()
+            if not (self.game_over or self.game_clear):
+                self.timer.start(self.get_drop_interval())
         elif key == Qt.Key_Down:
             if self.current._moveable(self.board, [1, 0]):
                 self.current.row += 1
         self.render()
-
-    def on_start_break(self):
-        # プレビュー解除：入力可に戻す
-        self.setWindowOpacity(1.0)
-        self.setWindowFlags(Qt.Window)  # 余計なフラグを外す
-        self.showFullScreen()           # ★ フルスクリーン
-        QTimer.singleShot(0, self._fit_view)
-        self._focus_game_window()
 
     def enable_interaction(self):
         #self.on_start_break()
